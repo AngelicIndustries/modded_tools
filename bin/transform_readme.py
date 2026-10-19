@@ -73,9 +73,42 @@ def parse_github_url(remote_url: str) -> Optional[Tuple[str, str]]:
 
 
 def get_default_branch() -> str:
-    """Get the default branch name (main, master, etc.)."""
+    """Get the remote's default branch (main, master, etc.).
+
+    Image links must point at a branch that exists on GitHub, so a local feature branch is only a fallback.
+    """
+    # The remote HEAD as last fetched, without network access
     try:
-        # Try to get the current branch first
+        result = subprocess.run(
+            ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            capture_output=True,
+            text=True,
+            check=True
+        )
+        ref = result.stdout.strip()
+        if ref.startswith("origin/"):
+            return ref[len("origin/"):]
+    except subprocess.CalledProcessError:
+        pass
+
+    # Ask the remote
+    try:
+        result = subprocess.run(
+            ["git", "remote", "show", "origin"],
+            capture_output=True,
+            text=True,
+            check=True
+        )
+        for line in result.stdout.split("\n"):
+            if "HEAD branch:" in line:
+                branch = line.split(":")[-1].strip()
+                if branch and branch != "(unknown)":
+                    return branch
+    except subprocess.CalledProcessError:
+        pass
+
+    # The current branch
+    try:
         result = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
             capture_output=True,
@@ -87,21 +120,7 @@ def get_default_branch() -> str:
             return branch
     except subprocess.CalledProcessError:
         pass
-    
-    # Try to detect default branch from remote
-    try:
-        result = subprocess.run(
-            ["git", "remote", "show", "origin"],
-            capture_output=True,
-            text=True,
-            check=True
-        )
-        for line in result.stdout.split("\n"):
-            if "HEAD branch:" in line:
-                return line.split(":")[-1].strip()
-    except subprocess.CalledProcessError:
-        pass
-    
+
     # Fallback to common defaults
     return "main"
 
@@ -191,7 +210,7 @@ def main():
     )
     parser.add_argument(
         "-b", "--branch",
-        help="Git branch name (default: auto-detect)"
+        help="Git branch name (default: the remote's default branch)"
     )
     parser.add_argument(
         "--repo",

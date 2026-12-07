@@ -36,6 +36,65 @@ class DependencyUpdateCheckerTests(unittest.TestCase):
 
         self.assertEqual(candidate, "2.2.9-GTNH")
 
+    def test_select_metadata_candidate_ignores_release_candidates_alphas_and_betas(self) -> None:
+        candidate = checker.select_metadata_candidate(
+            "v2.5.0-rc4",
+            "v2.5.0-rc4",
+            ["2.4.6-1.7.10", "v2.5.0-alpha1", "2.5.0-beta", "2.5.0-RC2", "v2.5.0-rc4"],
+        )
+
+        self.assertEqual(candidate, "2.4.6-1.7.10")
+        self.assertFalse(checker.is_pre_release_version("8206dd9-snapshot"))
+        self.assertFalse(checker.is_pre_release_version("2.4.6-1.7.10"))
+
+    @staticmethod
+    def metadata_responses(responses):
+        """urlopen stand-in: each URL answers with metadata listing the given versions, or raises the given error."""
+        def urlopen(request, timeout):
+            answer = responses[request.full_url]
+            if isinstance(answer, Exception):
+                raise answer
+            body = "<metadata><versioning><release>" + answer[-1] + "</release><versions>" + "".join(
+                "<version>" + version + "</version>" for version in answer) + "</versions></versioning></metadata>"
+            return io.BytesIO(body.encode())
+        return urlopen
+
+    def fetch_with(self, responses, current):
+        def http_error(code):
+            return checker.urllib.error.HTTPError("https://example.invalid", code, "error", {}, None)
+
+        answers = {url: http_error(answer) if isinstance(answer, int) else answer for url, answer in responses.items()}
+        with mock.patch.object(checker.urllib.request, "urlopen", side_effect=self.metadata_responses(answers)):
+            return checker.fetch_latest_from_metadata(list(responses), 0.01, current)
+
+    def test_a_failing_repository_keeps_later_ones_that_lack_the_current_version_out(self) -> None:
+        latest, source, _ = self.fetch_with({
+            "https://nexus.invalid/maven-metadata.xml": 502,
+            "https://central.invalid/maven-metadata.xml": 404,
+            "https://jitpack.invalid/maven-metadata.xml": ["2.0.0", "2.5.0"],
+        }, current="2.4.4-1.7.10")
+
+        self.assertIsNone(latest)
+        self.assertIsNone(source)
+
+    def test_a_failing_repository_still_lets_one_that_lists_the_current_version_answer(self) -> None:
+        latest, source, _ = self.fetch_with({
+            "https://nexus.invalid/maven-metadata.xml": checker.urllib.error.URLError("timed out"),
+            "https://mirror.invalid/maven-metadata.xml": ["2.4.4-1.7.10", "2.4.5-1.7.10"],
+        }, current="2.4.4-1.7.10")
+
+        self.assertEqual(latest, "2.4.5-1.7.10")
+        self.assertEqual(source, "https://mirror.invalid/maven-metadata.xml")
+
+    def test_a_vanished_current_version_still_updates_when_earlier_repositories_answer_404(self) -> None:
+        latest, source, _ = self.fetch_with({
+            "https://nexus.invalid/maven-metadata.xml": 404,
+            "https://central.invalid/maven-metadata.xml": ["1.1.0", "1.2.0"],
+        }, current="1.0.0")
+
+        self.assertEqual(latest, "1.2.0")
+        self.assertEqual(source, "https://central.invalid/maven-metadata.xml")
+
     def test_ipv4_addresses_are_tried_before_ipv6(self) -> None:
         ipv6_first = [
             (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", 443, 0, 0)),
@@ -100,7 +159,7 @@ class DependencyUpdateCheckerTests(unittest.TestCase):
         )
         checked_urls = []
 
-        def fetch_latest(urls, timeout_seconds):
+        def fetch_latest(urls, timeout_seconds, current_version=None):
             checked_urls.extend(urls)
             return (
                 "2.0.0",
@@ -192,7 +251,7 @@ class DependencyUpdateCheckerTests(unittest.TestCase):
         )
         captured_urls = []
 
-        def fetch_latest(urls, timeout_seconds):
+        def fetch_latest(urls, timeout_seconds, current_version=None):
             captured_urls.extend(urls)
             return (
                 "1.0.16",

@@ -73,6 +73,10 @@ PROJECT_REPOSITORY_FILES = [
 
 COORD_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.+\-]+$")
 PRE_SUFFIX_RE = re.compile(r"(?i)(?:^|[._-])pre$")
+# Release candidates and alphas or betas in Maven metadata, such as JitPack's v2.5.0-rc4 built from a GitHub tag
+PRE_RELEASE_RE = re.compile(r"(?i)(?:^|[._-])(?:pre|rc|alpha|beta)\d*$")
+# Statuses that mean a repository doesn't host the artifact, rather than that it couldn't answer
+NOT_HOSTED_STATUSES = (404, 410)
 REPOSITORY_URL_PATTERNS = [
     re.compile(r"""\burl\s*=\s*(?:uri\s*\(\s*)?["']([^"']+)["']\s*\)?"""),
     re.compile(r"""\burl\s+(?:uri\s*\(\s*)?["']([^"']+)["']\s*\)?"""),
@@ -109,14 +113,18 @@ def is_pre_suffix_version(version: str) -> bool:
     return bool(PRE_SUFFIX_RE.search(version.strip()))
 
 
+def is_pre_release_version(version: str) -> bool:
+    return bool(PRE_RELEASE_RE.search(version.strip()))
+
+
 def select_metadata_candidate(
     release: Optional[str], latest: Optional[str], versions: List[str]
 ) -> Optional[str]:
     for candidate in (release, latest):
-        if candidate and not is_pre_suffix_version(candidate):
+        if candidate and not is_pre_release_version(candidate):
             return candidate
 
-    stable_versions = [version for version in versions if not is_pre_suffix_version(version)]
+    stable_versions = [version for version in versions if not is_pre_release_version(version)]
     if stable_versions:
         return stable_versions[-1]
 
@@ -369,9 +377,16 @@ def prefer_ipv4_resolution():
         socket.getaddrinfo = system_getaddrinfo
 
 
-def fetch_latest_from_metadata(urls: List[str], timeout_seconds: float) -> Tuple[Optional[str], Optional[str], List[str]]:
+def fetch_latest_from_metadata(
+    urls: List[str], timeout_seconds: float, current_version: Optional[str] = None
+) -> Tuple[Optional[str], Optional[str], List[str]]:
+    """The newest stable version, the metadata URL it came from and that repository's versions, trying the
+    repositories in order. A repository that answers 404 doesn't host the artifact. One that fails otherwise (an
+    outage, a rate limit, a timeout) leaves that open, so a later repository only counts if it lists the current
+    version: otherwise JitPack or a mirror would stand in for the artifact's own repository while it is down."""
     headers = {"User-Agent": "ModdedTools-DependencyChecker/1.0"}
     last_versions: List[str] = []
+    unanswered = False
 
     for url in urls:
         request = urllib.request.Request(url, headers=headers)
@@ -380,19 +395,27 @@ def fetch_latest_from_metadata(urls: List[str], timeout_seconds: float) -> Tuple
                 with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
                     status = getattr(response, "status", None)
                     if status is not None and (status < 200 or status >= 300):
+                        unanswered = unanswered or status not in NOT_HOSTED_STATUSES
                         continue
                     data = response.read()
+        except urllib.error.HTTPError as error:
+            unanswered = unanswered or error.code not in NOT_HOSTED_STATUSES
+            continue
         except (urllib.error.URLError, TimeoutError, OSError):
+            unanswered = True
             continue
 
         try:
             root = ET.fromstring(data)
         except ET.ParseError:
+            unanswered = True
             continue
 
         release = first_tag_text(root, "release")
         latest = first_tag_text(root, "latest")
         versions = all_tag_texts(root, "version")
+        if unanswered and current_version and current_version not in versions:
+            continue
         last_versions = versions
 
         candidate = select_metadata_candidate(release, latest, versions)
@@ -629,7 +652,7 @@ def scan_dependencies(
 
         offset += len(line)
 
-    cache: Dict[Tuple[str, str], Tuple[Optional[str], Optional[str], List[str]]] = {}
+    cache: Dict[Tuple[str, str, str], Tuple[Optional[str], Optional[str], List[str]]] = {}
     modrinth_projects: Dict[str, List[dict]] = {}
     modrinth_cache: Dict[Tuple[str, str], Optional[dict]] = {}
     minecraft_version = project_minecraft_version(deps_file)
@@ -643,7 +666,7 @@ def scan_dependencies(
         artifact = entry["artifact"]
         current_version = entry["current_version"]
         extras: List[str] = entry["extras"]
-        cache_key = (group, artifact)
+        cache_key = (group, artifact, current_version)
         is_best_effort = group == "curse.maven"
 
         if progress_callback is not None:
@@ -673,7 +696,7 @@ def scan_dependencies(
         else:
             if cache_key not in cache:
                 urls = metadata_urls(group, artifact, extra_repos)
-                cache[cache_key] = fetch_latest_from_metadata(urls, timeout_seconds)
+                cache[cache_key] = fetch_latest_from_metadata(urls, timeout_seconds, current_version)
             latest_version, source_url, versions = cache[cache_key]
             if not latest_version or compare_with_known_order(current_version, latest_version, versions) <= 0:
                 continue
